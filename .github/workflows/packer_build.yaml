@@ -39,7 +39,7 @@ jobs:
     runs-on: "${{ inputs.runs-on }}"
     defaults:
       run:
-        working-directory: ${{ inputs.build_path }}/
+        working-directory: ${{ github.event.repository.name }}/${{ inputs.build_path }}/
     env:
       BWS_ACCESS_TOKEN: ${{ secrets.bw_access_token }}
     steps:
