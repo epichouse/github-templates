@@ -1,0 +1,89 @@
+# To be bade less proxmox specific at a later date
+
+name: Template - Build Packer Image
+
+on:
+  workflow_call:
+    inputs:
+      build_path:
+        required: true
+        type: string
+      proxmox_vm_id:
+        required: true
+        type: string
+      proxmox_url:
+        required: true
+        type: string
+      proxmox_node:
+        required: true
+        type: string
+      proxmox_storage_pool:
+        required: true
+        type: string
+      proxmox_cloud_init:
+        required: false
+        type: boolean
+        default: false
+      runs-on:
+        type: string
+        description: Site used for job execution on non multisite jobs
+        default: 'ldn'
+    secrets:
+      gh_pat_token:
+      bw_access_token:
+      proxmox_password:
+
+jobs:
+  build:
+    runs-on: "${{ inputs.runs-on }}"
+    defaults:
+      run:
+        working-directory: ${{ inputs.build_path }}/
+    steps:
+      - name: Checkout Repository (${{ github.event.repository.name }})
+        uses: actions/checkout@v7
+        with:
+          path: "${{ github.event.repository.name }}"
+
+      - name: Checkout Repository (ansible-roles)
+        uses: actions/checkout@v7
+        with:
+          path: ansible-roles
+          token: ${{secrets.gh_pat_token}}
+          ref: 'main'
+          repository: 'epichouse/ansible-roles'
+
+      - name: Packer Init
+        run: packer init build.pkr.hcl
+
+      - name: Packer Validate
+        run: >-
+          packer validate
+          -var 'proxmox_username=root@pam'
+          -var 'proxmox_password=${{ secrets.proxmox_password }}'
+          -var 'proxmox_url=${{ inputs.proxmox_url }}'
+          -var 'proxmox_node=${{ inputs.proxmox_node }}'
+          -var 'proxmox_storage_pool=${{ inputs.proxmox_storage_pool }}'
+          -var 'vm_id=${{ inputs.proxmox_vm_id }}'
+          build.pkr.hcl
+
+      - name: Remove Existing Image
+        run: |
+          ssh sa@${{ inputs.proxmox_node }} "sudo qm stop ${{ inputs.proxmox_vm_id }} || true"
+          ssh sa@${{ inputs.proxmox_node }} "sudo qm destroy ${{ inputs.proxmox_vm_id }} || true"
+
+      - name: Packer Build
+        run: >-
+          packer build
+          -var 'proxmox_username=root@pam'
+          -var 'proxmox_password=${{ secrets.proxmox_password }}'
+          -var 'proxmox_url=${{ inputs.proxmox_url }}'
+          -var 'proxmox_node=${{ inputs.proxmox_node }}'
+          -var 'proxmox_storage_pool=${{ inputs.proxmox_storage_pool }}'
+          -var 'vm_id=${{ inputs.proxmox_vm_id }}'
+          build.pkr.hcl
+
+      - name: Set Cloud Init Config
+        run: |
+          ssh sa@${{ inputs.proxmox_node }} "sudo qm set ${{ inputs.proxmox_vm_id }} --cipassword ${{ secrets.sa_password }} --ciupgrade false --ciuser sa --ipconfig0 ip=dhcp"
+        if: ${{ inputs.proxmox_cloud_init == true }}
