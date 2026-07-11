@@ -1,4 +1,5 @@
-# To be bade less proxmox specific at a later date
+# TODO: make this non proxmox specific
+# TODO: add Azure optional azure authentication similar to ansible wf
 
 name: Template - Build Packer Image
 
