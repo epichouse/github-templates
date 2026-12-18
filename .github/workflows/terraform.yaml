@@ -120,6 +120,13 @@ jobs:
   apply:
     name: Terraform Apply
     runs-on: ${{ inputs.site }}
+    container:
+      image: ghcr.io/epichouse/github-management/action-runner:latest
+      credentials:
+        username: danshaw509
+        password: ${{ secrets.gh_pat_token }}
+      volumes:
+        - /srv/cache:/cache
     defaults:
       run:
         working-directory: "${{ github.event.repository.name }}"
