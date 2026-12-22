@@ -85,6 +85,9 @@ jobs:
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
+        with:
+          # The wrapper doesn't pass through plan's -detailed-exitcode, which the plan step relies on
+          terraform_wrapper: false
       - name: Azure Login
         run: |
           az login \
