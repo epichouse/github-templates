@@ -39,6 +39,11 @@ on:
         description: List Terraform State
         required: false
         default: 'false'
+      environment:
+        type: string
+        description: GitHub environment for the apply job, e.g. one that requires approval. When set, the apply job always runs (execute_apply is ignored) and waits on the environment's protection rules. Empty runs the apply only when execute_apply is true, without an environment
+        required: false
+        default: ''
     secrets:
       gh_pat_token:
       arm_client_id:
@@ -52,6 +57,8 @@ jobs:
   plan:
     name: Terraform Plan
     runs-on: ${{ inputs.site }}
+    outputs:
+      has_changes: ${{ steps.plan.outputs.has_changes }}
     container:
       image: ghcr.io/epichouse/github-management/action-runner:latest
       credentials:
@@ -100,13 +107,23 @@ jobs:
         run: terraform state list
         working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
         if: ${{ inputs.list_state == 'true' }}
-      - name: Terraform Plan (Deploy Mode)
-        run: terraform plan -out=tfplan
-        if: inputs.mode == 'deploy'
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
-      - name: Terraform Plan (Destroy Mode)
-        run: terraform plan -out=tfplan -destroy
-        if: inputs.mode == 'destroy'
+      - name: Terraform Plan (${{ inputs.mode }} Mode)
+        id: plan
+        # -detailed-exitcode: 0 = no changes, 1 = error, 2 = changes present
+        run: |
+          set +e
+          if [ "${{ inputs.mode }}" = "destroy" ]; then
+            terraform plan -out=tfplan -detailed-exitcode -destroy
+          else
+            terraform plan -out=tfplan -detailed-exitcode
+          fi
+          code=$?
+          set -e
+          case "$code" in
+            0) echo "has_changes=false" >> "$GITHUB_OUTPUT"; echo "::notice title=No changes::Terraform plan has no changes, apply will be skipped" ;;
+            2) echo "has_changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$code" ;;
+          esac
         working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
       - name: Terraform Plan Summary
         run: terraform show -json tfplan | tf-summarize
@@ -131,7 +148,10 @@ jobs:
       run:
         working-directory: "${{ github.event.repository.name }}"
     needs: plan
-    if: ${{ inputs.execute_apply == 'true' }}
+    # Skipped when the plan has no changes. With an environment set the apply always runs otherwise,
+    # gated by the environment's protection rules (e.g. required reviewers)
+    if: ${{ needs.plan.outputs.has_changes == 'true' && (inputs.execute_apply == 'true' || inputs.environment != '') }}
+    environment: ${{ inputs.environment }}
     env:
       ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
       ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
