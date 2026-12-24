@@ -129,7 +129,59 @@ jobs:
           esac
         working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
       - name: Terraform Plan Summary
-        run: terraform show -json tfplan | tf-summarize
+        if: steps.plan.outcome == 'success'
+        env:
+          MODE: ${{ inputs.mode }}
+          DIRECTORY: ${{ inputs.directory }}
+          HAS_CHANGES: ${{ steps.plan.outputs.has_changes }}
+          APPLY: ${{ (inputs.execute_apply == 'true' || inputs.environment != '') && 'true' || 'false' }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          terraform show -json tfplan > tfplan.json
+          {
+            echo "## Terraform $MODE: \`$DIRECTORY\`"
+            echo
+            if [ "$HAS_CHANGES" != "true" ]; then
+              echo "_No changes. Infrastructure matches the configuration._"
+            else
+              python3 -I - tfplan.json <<'EOF'
+          import json, sys
+          plan = json.load(open(sys.argv[1]))
+          icon = {"create": "➕ create", "delete": "🗑️ delete", "update": "✏️ update",
+                  "read": "📖 read", "no-op": None}
+          rows, counts = [], {}
+          for rc in plan.get("resource_changes", []):
+              actions = rc["change"]["actions"]
+              if actions == ["no-op"]:
+                  continue
+              label = "♻️ replace" if set(actions) == {"create", "delete"} else icon.get(actions[0], actions[0])
+              counts[label] = counts.get(label, 0) + 1
+              rows.append(f"| {label} | `{rc['address']}` |")
+          print("**" + ", ".join(f"{n} to {l.split(' ', 1)[1]}" for l, n in counts.items()) + "**\n")
+          print("| Action | Resource |\n| --- | --- |")
+          print("\n".join(rows))
+          EOF
+            fi
+            echo
+            if [ "$APPLY" = "true" ]; then
+              if [ -n "$ENVIRONMENT" ]; then
+                echo "Apply: **enabled** (waits on environment \`$ENVIRONMENT\`)"
+              else
+                echo "Apply: **enabled**"
+              fi
+            else
+              echo "Apply: _disabled (plan only)_"
+            fi
+            echo
+            echo "<details><summary>Full plan</summary>"
+            echo
+            echo '```'
+            terraform show -no-color tfplan
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f tfplan.json
         working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
       - name: Upload Plan for Apply
         uses: actions/upload-artifact@v7
@@ -194,7 +246,29 @@ jobs:
           -backend-config="resource_group_name=${{ inputs.AZURE_RESOURCE_GROUP_NAME }}" \
         working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
       - name: Terraform Apply
+        id: apply
         run: terraform apply -auto-approve "tfplan"
+        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
+      - name: Terraform Apply Summary
+        if: ${{ always() && steps.apply.outcome != 'skipped' }}
+        env:
+          MODE: ${{ inputs.mode }}
+          DIRECTORY: ${{ inputs.directory }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+        run: |
+          {
+            echo "## Terraform $MODE apply: \`$DIRECTORY\`"
+            echo
+            echo "Result: **$APPLY_OUTCOME**"
+            echo
+            echo "<details><summary>Resources in state</summary>"
+            echo
+            echo "| Resource |"
+            echo "| --- |"
+            terraform state list 2>/dev/null | sed 's/.*/| `&` |/'
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
         working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
       - name: Terraform State List (Post Apply)
         run: terraform state list
