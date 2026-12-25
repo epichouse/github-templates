@@ -149,7 +149,7 @@ jobs:
           import json, sys
           plan = json.load(open(sys.argv[1]))
           icon = {"create": "➕ create", "delete": "🗑️ delete", "update": "✏️ update",
-                  "read": "📖 read", "no-op": None}
+                  "read": "📖 read", "forget": "👋 forget", "no-op": None}
           rows, counts = [], {}
           for rc in plan.get("resource_changes", []):
               actions = rc["change"]["actions"]
