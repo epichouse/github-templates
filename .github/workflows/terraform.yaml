@@ -39,6 +39,14 @@ on:
         required: false
         type: string
         default: ""
+      deployment_name:
+        description: >-
+          Record each apply as a GitHub deployment to this environment name, e.g. "prod". This is only
+          a record and gates nothing. The calling job needs "deployments: write". Ignored when
+          environment is set, as GitHub then records the deployment itself.
+        required: false
+        type: string
+        default: ""
       runs_on:
         description: Runner label
         required: false
@@ -231,9 +239,56 @@ jobs:
       - name: Terraform Init
         run: terraform init -no-color ${{ inputs.terraform_init_options }}
 
+      - name: Create Deployment
+        id: deployment
+        if: inputs.deployment_name != '' && inputs.environment == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYMENT_NAME: ${{ inputs.deployment_name }}
+          MODE: ${{ inputs.mode }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          api() {
+            curl -sS --fail-with-body --max-time 30 -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1" -d @-
+          }
+          # Empty required_contexts: this run's own checks are still in progress and would block it
+          if ! response=$(jq -n --arg ref "$GITHUB_SHA" --arg env "$DEPLOYMENT_NAME" --arg mode "$MODE" \
+            '{ref: $ref, environment: $env, description: "Terraform \($mode)", auto_merge: false, required_contexts: []}' \
+            | api deployments); then
+            echo "$response"
+            echo "::error::Could not create a deployment. The calling job needs 'deployments: write'"
+            exit 1
+          fi
+          id=$(jq -er .id <<< "$response")
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          jq -n --arg url "$RUN_URL" '{state: "in_progress", log_url: $url}' | api "deployments/$id/statuses" > /dev/null
+
       - name: Terraform Apply
         id: apply
         run: terraform apply -no-color -lock-timeout=5m tfplan
+
+      - name: Update Deployment Status
+        if: always() && steps.deployment.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+          MODE: ${{ inputs.mode }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          case "$APPLY_OUTCOME:$MODE" in
+            success:destroy) state=inactive ;;
+            success:*) state=success ;;
+            failure:*) state=failure ;;
+            *) state=error ;;
+          esac
+          # Only warn on failure, so a completed apply isn't reported as failed
+          jq -n --arg state "$state" --arg url "$RUN_URL" '{state: $state, log_url: $url}' \
+            | curl -sS --fail-with-body --max-time 30 -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" -d @- > /dev/null \
+            || echo "::warning::Could not set deployment $DEPLOYMENT_ID to $state"
 
       - name: Apply Summary
         if: always() && steps.apply.outcome != 'skipped'

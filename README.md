@@ -29,6 +29,10 @@ jobs:
         -backend-config=key=app/test.tfstate
         -backend-config=use_azuread_auth=true
       terraform_additional_options: -var config_path=../config/test
+      deployment_name: test
+    permissions:
+      contents: read
+      deployments: write # only needed with deployment_name
     secrets: inherit
 ```
 
@@ -40,6 +44,7 @@ jobs:
 | `apply` | `false` | Apply the plan (otherwise plan only) |
 | `mode` | `deploy` | `deploy` or `destroy` |
 | `environment` | | GitHub environment that gates the apply job. When set, `apply` is ignored and any plan with changes waits on the environment's protection rules |
+| `deployment_name` | | Record each apply as a GitHub deployment to this environment name. Only a record: it gates nothing. Ignored when `environment` is set |
 | `runs_on` | `ldn` | Runner label |
 
 Required secrets (passed with `secrets: inherit`):
