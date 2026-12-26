@@ -1,146 +1,136 @@
+name: Template - Terraform Deployment
+
 on:
   workflow_call:
     inputs:
+      working_directory:
+        description: Terraform root module directory, relative to the calling repository root
+        required: true
+        type: string
+      terraform_init_options:
+        description: >-
+          Extra arguments passed to terraform init, typically the backend settings for a
+          partial backend block, e.g. "-backend-config=key=app/test.tfstate -backend-config=...".
+        required: false
+        type: string
+        default: ""
+      terraform_additional_options:
+        description: >-
+          Extra arguments passed to terraform plan, e.g. "-var config_path=../config/test".
+          Relative paths are relative to working_directory.
+        required: false
+        type: string
+        default: ""
+      apply:
+        description: Apply the plan (otherwise plan only)
+        required: false
+        type: boolean
+        default: false
       mode:
+        description: deploy or destroy
         required: false
+        type: string
         default: deploy
-        type: string
-        description: The mode of the workflow (deploy/destroy)
-      site:
-        type: string
-        description: Site used for job execution on non multisite jobs
-        required: true
-      azure_storage_key:
-        type: string
-        description: Terraform State Filename
-        required: true
-      azure_storage_account_name:
-        type: string
-        description: Azure Storage Account Name
-        required: true
-      azure_storage_container_name:
-        type: string
-        description: Azure Storage Container Name
-        required: true
-      azure_resource_group_name:
-        type: string
-        description: Azure Resource Group Name
-        required: true
-      directory:
-        type: string
-        description: Terraform Working Directory
-      execute_apply:
-        type: string
-        description: Apply Terraform Plan
-        required: false
-        default: 'false'
-      list_state:
-        type: string
-        description: List Terraform State
-        required: false
-        default: 'false'
       environment:
-        type: string
-        description: GitHub environment for the apply job, e.g. one that requires approval. When set, the apply job always runs (execute_apply is ignored) and waits on the environment's protection rules. Empty runs the apply only when execute_apply is true, without an environment
+        description: >-
+          GitHub environment for the apply job, e.g. one that requires approval. When set, any plan
+          with changes goes on to the apply job (apply is ignored), which waits on the environment's
+          protection rules. When empty, the apply job only runs if apply is true.
         required: false
-        default: ''
-    secrets:
-      gh_pat_token:
-      arm_client_id:
-      arm_client_secret:
-      arm_subscription_id:
-      arm_tenant_id:
-      bw_access_token:
-      bw_organization_id:
+        type: string
+        default: ""
+      runs_on:
+        description: Runner label
+        required: false
+        type: string
+        default: ldn
 
 jobs:
   plan:
     name: Terraform Plan
-    runs-on: ${{ inputs.site }}
+    runs-on: ${{ inputs.runs_on }}
     outputs:
       has_changes: ${{ steps.plan.outputs.has_changes }}
     container:
       image: ghcr.io/epichouse/github-management/action-runner:latest
       credentials:
         username: danshaw509
-        password: ${{ secrets.gh_pat_token }}
+        password: ${{ secrets.GH_PAT_TOKEN }}
       volumes:
         - /srv/cache:/cache
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      BW_ACCESS_TOKEN: ${{ secrets.BW_ACCESS_TOKEN }}
+      BW_ORGANIZATION_ID: ${{ secrets.BW_ORGANIZATION_ID }}
     defaults:
       run:
-        working-directory: "${{ github.event.repository.name }}"
-    env:
-      ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
-      ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
-      BW_ACCESS_TOKEN: ${{ secrets.bw_access_token }}
-      BW_ORGANIZATION_ID: ${{ secrets.bw_organization_id }}
+        shell: bash
+        working-directory: ${{ github.repository }}/${{ inputs.working_directory }}
     steps:
-      - name: Mode Check
-        run: echo "::warning title=WORKFLOW RUNNING IN DESTRUCTIVE MODE::Warning this workflow is running in destructive mode"
-        if: ${{ inputs.mode == 'destroy'}}
-      - name: Checkout Repository (${{ github.event.repository.name }})
+      - name: Validate Inputs
+        working-directory: /
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          case "$MODE" in
+            deploy) ;;
+            destroy) echo "::warning title=DESTROY MODE::This run plans a destroy of every resource in state" ;;
+            *) echo "::error::mode must be 'deploy' or 'destroy' (got '$MODE')"; exit 1 ;;
+          esac
+
+      - name: Checkout Deployment Repository
         uses: actions/checkout@v7
         with:
-          path: "${{ github.event.repository.name }}"
+          path: ${{ github.repository }}
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
         with:
           # The wrapper doesn't pass through plan's -detailed-exitcode, which the plan step relies on
           terraform_wrapper: false
-      - name: Azure Login
-        run: |
-          az login \
-          --service-principal \
-          -t ${{ secrets.ARM_TENANT_ID }} \
-          -u ${{secrets.ARM_CLIENT_ID}} \
-          -p ${{ secrets.ARM_CLIENT_SECRET }} \
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -diff -recursive || echo "::warning title=terraform fmt::Files are not formatted (run terraform fmt)"
+
       - name: Terraform Init
-        run: |
-          terraform init \
-          -backend-config="storage_account_name=${{ inputs.AZURE_STORAGE_ACCOUNT_NAME }}" \
-          -backend-config="container_name=${{ inputs.AZURE_STORAGE_CONTAINER_NAME }}" \
-          -backend-config="key=${{ inputs.AZURE_STORAGE_KEY }}" \
-          -backend-config="use_azuread_auth=true" \
-          -backend-config="client_secret=${{ secrets.ARM_CLIENT_SECRET }}" \
-          -backend-config="client_id=${{ secrets.ARM_CLIENT_ID }}" \
-          -backend-config="resource_group_name=${{ inputs.AZURE_RESOURCE_GROUP_NAME }}" \
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
-      - name: Terraform State List
-        run: terraform state list
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
-        if: ${{ inputs.list_state == 'true' }}
-      - name: Terraform Plan (${{ inputs.mode }} Mode)
+        run: terraform init -no-color ${{ inputs.terraform_init_options }}
+
+      - name: Terraform Validate
+        run: terraform validate -no-color
+
+      - name: Terraform Plan
         id: plan
         # -detailed-exitcode: 0 = no changes, 1 = error, 2 = changes present
         run: |
           set +e
-          if [ "${{ inputs.mode }}" = "destroy" ]; then
-            terraform plan -out=tfplan -detailed-exitcode -destroy
-          else
-            terraform plan -out=tfplan -detailed-exitcode
-          fi
-          code=$?
+          terraform plan -no-color -lock-timeout=5m -detailed-exitcode -out=tfplan \
+            ${{ inputs.mode == 'destroy' && '-destroy' || '' }} \
+            ${{ inputs.terraform_additional_options }}
+          rc=$?
           set -e
-          case "$code" in
-            0) echo "has_changes=false" >> "$GITHUB_OUTPUT"; echo "::notice title=No changes::Terraform plan has no changes, apply will be skipped" ;;
-            2) echo "has_changes=true" >> "$GITHUB_OUTPUT" ;;
-            *) exit "$code" ;;
+          case $rc in
+            0) echo "has_changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has_changes=true"  >> "$GITHUB_OUTPUT" ;;
+            *) exit $rc ;;
           esac
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
-      - name: Terraform Plan Summary
+
+      - name: Plan Summary
         if: steps.plan.outcome == 'success'
         env:
           MODE: ${{ inputs.mode }}
-          DIRECTORY: ${{ inputs.directory }}
           HAS_CHANGES: ${{ steps.plan.outputs.has_changes }}
-          APPLY: ${{ (inputs.execute_apply == 'true' || inputs.environment != '') && 'true' || 'false' }}
+          APPLY: ${{ (inputs.apply || inputs.environment != '') && 'true' || 'false' }}
           ENVIRONMENT: ${{ inputs.environment }}
         run: |
           set -euo pipefail
           terraform show -json tfplan > tfplan.json
           {
-            echo "## Terraform $MODE: \`$DIRECTORY\`"
+            echo "## Terraform $MODE: \`${{ inputs.working_directory }}\`"
             echo
             if [ "$HAS_CHANGES" != "true" ]; then
               echo "_No changes. Infrastructure matches the configuration._"
@@ -164,14 +154,12 @@ jobs:
           EOF
             fi
             echo
-            if [ "$APPLY" = "true" ]; then
-              if [ -n "$ENVIRONMENT" ]; then
-                echo "Apply: **enabled** (waits on environment \`$ENVIRONMENT\`)"
-              else
-                echo "Apply: **enabled**"
-              fi
-            else
+            if [ "$APPLY" != "true" ]; then
               echo "Apply: _disabled (plan only)_"
+            elif [ -n "$ENVIRONMENT" ]; then
+              echo "Apply: **enabled** (waits on environment \`$ENVIRONMENT\`)"
+            else
+              echo "Apply: **enabled**"
             fi
             echo
             echo "<details><summary>Full plan</summary>"
@@ -182,82 +170,79 @@ jobs:
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
           rm -f tfplan.json
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
+
       - name: Upload Plan for Apply
+        if: steps.plan.outputs.has_changes == 'true' && (inputs.apply || inputs.environment != '')
         uses: actions/upload-artifact@v7
         with:
-          name: tfplan-${{ inputs.mode}}
-          path: ${{ github.event.repository.name }}/${{ inputs.directory }}/tfplan
+          name: tfplan-${{ inputs.mode }}
+          path: ${{ github.repository }}/${{ inputs.working_directory }}/tfplan
+
+      - name: Clean Up
+        if: always()
+        working-directory: /
+        run: rm -f "$GITHUB_WORKSPACE/${{ github.repository }}/${{ inputs.working_directory }}"/{tfplan,tfplan.json}
 
   apply:
     name: Terraform Apply
-    runs-on: ${{ inputs.site }}
+    needs: plan
+    # Skipped when the plan has no changes. With an environment set the apply always runs otherwise,
+    # gated by the environment's protection rules (e.g. required reviewers)
+    if: ${{ needs.plan.outputs.has_changes == 'true' && (inputs.apply || inputs.environment != '') }}
+    runs-on: ${{ inputs.runs_on }}
+    environment: ${{ inputs.environment }}
     container:
       image: ghcr.io/epichouse/github-management/action-runner:latest
       credentials:
         username: danshaw509
-        password: ${{ secrets.gh_pat_token }}
+        password: ${{ secrets.GH_PAT_TOKEN }}
       volumes:
         - /srv/cache:/cache
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      BW_ACCESS_TOKEN: ${{ secrets.BW_ACCESS_TOKEN }}
+      BW_ORGANIZATION_ID: ${{ secrets.BW_ORGANIZATION_ID }}
     defaults:
       run:
-        working-directory: "${{ github.event.repository.name }}"
-    needs: plan
-    # Skipped when the plan has no changes. With an environment set the apply always runs otherwise,
-    # gated by the environment's protection rules (e.g. required reviewers)
-    if: ${{ needs.plan.outputs.has_changes == 'true' && (inputs.execute_apply == 'true' || inputs.environment != '') }}
-    environment: ${{ inputs.environment }}
-    env:
-      ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
-      ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
-      BW_ACCESS_TOKEN: ${{ secrets.bw_access_token }}
-      BW_ORGANIZATION_ID: ${{ secrets.bw_organization_id }}
+        shell: bash
+        working-directory: ${{ github.repository }}/${{ inputs.working_directory }}
     steps:
-      - name: Mode Check
-        run: echo "::warning title=WORKFLOW RUNNING IN DESTRUCTIVE MODE::Warning this workflow is running in destructive mode"
-        if: ${{ inputs.mode == 'destroy'}}
-      - name: Checkout Repository (${{ github.event.repository.name }})
+      - name: Checkout Deployment Repository
         uses: actions/checkout@v7
         with:
-          path: "${{ github.event.repository.name }}"
+          path: ${{ github.repository }}
+
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
       - name: Download Plan
         uses: actions/download-artifact@v7
         with:
-          name: tfplan-${{ inputs.mode}}
-          path: ${{ github.event.repository.name }}/${{ inputs.directory }}/
-      - name: Azure Login
-        run: |
-          az login \
-          --service-principal \
-          -t ${{ secrets.ARM_TENANT_ID }} \
-          -u ${{secrets.ARM_CLIENT_ID}} \
-          -p ${{ secrets.ARM_CLIENT_SECRET }} \
+          name: tfplan-${{ inputs.mode }}
+          path: ${{ github.repository }}/${{ inputs.working_directory }}
+
       - name: Terraform Init
-        run: |
-          terraform init \
-          -backend-config="storage_account_name=${{ inputs.AZURE_STORAGE_ACCOUNT_NAME }}" \
-          -backend-config="container_name=${{ inputs.AZURE_STORAGE_CONTAINER_NAME }}" \
-          -backend-config="key=${{ inputs.AZURE_STORAGE_KEY }}" \
-          -backend-config="use_azuread_auth=true" \
-          -backend-config="client_secret=${{ secrets.ARM_CLIENT_SECRET }}" \
-          -backend-config="client_id=${{ secrets.ARM_CLIENT_ID }}" \
-          -backend-config="resource_group_name=${{ inputs.AZURE_RESOURCE_GROUP_NAME }}" \
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
+        run: terraform init -no-color ${{ inputs.terraform_init_options }}
+
       - name: Terraform Apply
         id: apply
-        run: terraform apply -auto-approve "tfplan"
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
-      - name: Terraform Apply Summary
-        if: ${{ always() && steps.apply.outcome != 'skipped' }}
+        run: terraform apply -no-color -lock-timeout=5m tfplan
+
+      - name: Apply Summary
+        if: always() && steps.apply.outcome != 'skipped'
         env:
           MODE: ${{ inputs.mode }}
-          DIRECTORY: ${{ inputs.directory }}
           APPLY_OUTCOME: ${{ steps.apply.outcome }}
         run: |
           {
-            echo "## Terraform $MODE apply: \`$DIRECTORY\`"
+            echo "## Terraform $MODE apply: \`${{ inputs.working_directory }}\`"
             echo
             echo "Result: **$APPLY_OUTCOME**"
             echo
@@ -269,8 +254,8 @@ jobs:
             echo
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
-      - name: Terraform State List (Post Apply)
-        run: terraform state list
-        working-directory: "${{ github.event.repository.name }}/${{ inputs.directory }}"
-        if: ${{ inputs.list_state == 'true' }}
+
+      - name: Clean Up
+        if: always()
+        working-directory: /
+        run: rm -f "$GITHUB_WORKSPACE/${{ github.repository }}/${{ inputs.working_directory }}/tfplan"
